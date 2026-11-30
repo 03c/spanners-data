@@ -123,6 +123,43 @@ cargo build --release --manifest-path apps/spike-egui/Cargo.toml
 cargo build --release --manifest-path apps/spike-tauri/src-tauri/Cargo.toml
 ```
 
+## Releases
+
+Every merge to main publishes a rolling prerelease tagged `main-build`, with the
+version `<workspace version>-dev.<run number>` (for example `0.1.0-dev.123`).
+The tag is reused on every merge, so a download URL under
+`releases/download/main-build/` keeps working. Stable releases are tagged
+`vX.Y.Z` and never touch the rolling one.
+
+Each release attaches four assets plus a `.sha256` for each:
+
+| Asset | Platform | Contents |
+| --- | --- | --- |
+| `spanners-<version>-linux-x64` | Linux x64 | raw ELF binary |
+| `spanners-<version>-linux-x64.tar.gz` | Linux x64 | archive, binary only |
+| `spanners-<version>-windows-x64.exe` | Windows x64 | raw PE binary |
+| `spanners-<version>-windows-x64.zip` | Windows x64 | archive, binary only |
+
+The binary prints the version it was built as: `spanners --version`.
+
+To cut a release, bump `[workspace.package] version` in `Cargo.toml`, let cargo
+update `Cargo.lock`, commit both to main, then tag and push:
+
+```bash
+# Cargo.toml: version = "0.2.0" under [workspace.package]
+cargo build --release -p spanners-cli   # updates Cargo.lock for the new version
+git add Cargo.toml Cargo.lock
+git commit -m "release 0.2.0"
+git push origin main
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The tag must match the workspace version; the workflow fails with a clear
+message if it does not, rather than publishing assets named after the tag that
+print a different version. A manual run of the Release workflow has a
+`dry_run` input that builds and packages without publishing.
+
 ## Decide the shell
 
 ```bash

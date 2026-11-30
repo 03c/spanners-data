@@ -12,6 +12,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package, but do not publish the release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -25,8 +30,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Version is computed once and passed down. The Windows leg must not derive it
+  # from a tag with its own logic, or a mismatch could ship a binary that
+  # disagrees with its asset names.
+  version:
+    name: version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      is_tag: ${{ steps.version.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      - name: compute version
+        id: version
+        run: ./.github/scripts/release-version.sh
+
   build:
     name: build (${{ matrix.label }})
+    needs: version
     runs-on: ${{ matrix.runner }}
     if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
     strategy:
@@ -36,11 +60,11 @@ jobs:
           - label: linux-x64
             runner: ubuntu-22.04
             binary: spanners
-            archive: tar.gz
           - label: windows-x64
             runner: windows-latest
             binary: spanners.exe
-            archive: zip
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,30 +74,74 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: set reported version
+        shell: bash
+        run: |
+          if [ "${{ needs.version.outputs.is_tag }}" = "true" ]; then
+            # A tag already matches the workspace version, so the manifest is
+            # untouched and the build below can keep --locked.
+            exit 0
+          fi
+          # `spanners --version` comes from the package version at compile
+          # time, so a dev build has to rewrite the manifest first. That changes
+          # workspace member versions recorded in Cargo.lock, which is why the
+          # build cannot use --locked: cargo rewrites the lockfile as part of it.
+          # The rewrite is local to the runner and is not committed.
+          sed -i '/^\[workspace.package\]/,/^\[/ s/^version = ".*"/version = "'"$RELEASE_VERSION"'"/' Cargo.toml
+          grep -qF "version = \"$RELEASE_VERSION\"" Cargo.toml
+
       - name: build
-        run: cargo build --release -p spanners-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.version.outputs.is_tag }}" = "true" ]; then
+            cargo build --release -p spanners-cli --locked
+          else
+            cargo build --release -p spanners-cli
+          fi
+
+      - name: verify reported version
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/release/${{ matrix.binary }}"
+          reported=$("$bin" --version)
+          case "$reported" in
+            *"$RELEASE_VERSION"*) ;;
+            *)
+              echo "::error::$bin reported '$reported', expected version $RELEASE_VERSION"
+              exit 1
+              ;;
+          esac
+          echo "$reported"
 
       - name: package (linux)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
-          set -o pipefail
-          # The workspace version is the release version; reading it from
-          # Cargo.toml keeps the asset names honest when the manifest changes.
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          base="spanners-${version}-${{ matrix.label }}"
+          set -euo pipefail
+          base="spanners-${RELEASE_VERSION}-${{ matrix.label }}"
           mkdir -p dist
-          tar -czf "dist/${base}.${{ matrix.archive }}" -C target/release "${{ matrix.binary }}"
-          sha256sum "dist/${base}.${{ matrix.archive }}" > "dist/${base}.sha256"
+          # The raw ELF is attached as-is; the tarball holds the same binary
+          # under its canonical name, so `tar xf` gives you `spanners`.
+          install -m 0755 "target/release/${{ matrix.binary }}" "dist/${base}"
+          tar -czf "dist/${base}.tar.gz" -C target/release "${{ matrix.binary }}"
+          for f in "${base}" "${base}.tar.gz"; do
+            (cd dist && sha256sum "$f" > "$f.sha256")
+          done
 
       - name: package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
-          $base = "spanners-$version-${{ matrix.label }}"
+          $base = "spanners-$env:RELEASE_VERSION-${{ matrix.label }}"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target/release/${{ matrix.binary }}" -DestinationPath "dist/$base.${{ matrix.archive }}"
-          (Get-FileHash "dist/$base.${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLower() | Set-Content "dist/$base.sha256"
+          Copy-Item "target/release/${{ matrix.binary }}" "dist/$base.exe"
+          Compress-Archive -Path "target/release/${{ matrix.binary }}" -DestinationPath "dist/$base.zip" -Force
+          foreach ($name in @("$base.exe", "$base.zip")) {
+            $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $name" | Set-Content "dist/$name.sha256"
+          }
 
       - name: upload dist
         uses: actions/upload-artifact@v4
@@ -83,12 +151,20 @@ jobs:
 
   publish:
     name: publish release
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-22.04
+    # A dry run stops here: the build and the packaging above are the parts
+    # worth exercising before a tag exists.
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == false }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          # Tags and full history: `git describe` picks the previous stable tag
+          # and the changelog walks everything since it. fetch-tags keeps the
+          # local tag around even though the checkout is by SHA, not ref name.
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -96,33 +172,43 @@ jobs:
           merge-multiple: true
 
       - name: release notes
-        run: |
-          {
-            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-            commit=$(git rev-parse --short HEAD)
-            echo "spanners ${version}, built from \`${commit}\` on GitHub-hosted runners."
-            echo
-            echo "| Asset | SHA-256 |"
-            echo "| --- | --- |"
-            for f in dist/*.sha256; do
-              echo "| $(basename "${f%.sha256}") | $(cut -d' ' -f1 "$f") |"
-            done
-            echo
-            echo "Binary only, no installer. \`spanners connections add <url>\` then \`spanners query\`."
-          } > notes.md
-          cat notes.md
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          IS_TAG: ${{ needs.version.outputs.is_tag }}
+        run: ./.github/scripts/release-notes.sh
 
-      # A JS action, so this job needs Node 20+ and git on the runner. It is the
-      # only step here that talks to GitHub, and the only one that needs a token.
+      - name: clear previous rolling assets
+        if: ${{ needs.version.outputs.is_tag != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.version.outputs.tag }}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "no $tag release yet; nothing to prune"
+            exit 0
+          fi
+          # Asset names carry the dev version, so without this the rolling
+          # release would grow by eight files on every merge. The release and
+          # its tag stay; only the assets from the previous build go.
+          assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            gh release delete-asset "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --yes
+          done <<< "$assets"
+
+      # A JS action, so this job needs Node 20+ and git on the runner. It
+      # creates or updates the release and uploads the assets above.
       - name: release
         uses: softprops/action-gh-release@v2
         with:
-          # Merges to main share one rolling tag so the download URL stays stable
-          # and each merge replaces the previous build; version tags get their own.
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'main-build' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('spanners {0}', github.ref_name) || 'spanners main build' }}
-          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
-          overwrite: true
+          # Merges to main share one rolling tag; version tags get their own.
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ format('spanners {0}', needs.version.outputs.version) }}
+          prerelease: ${{ needs.version.outputs.is_tag != 'true' }}
+          # v2 overwrites same-named assets by default, which covers re-running
+          # a tag release; main builds are pruned above.
           body_path: notes.md
           files: dist/*
           # An empty dist would publish a release with no assets and look green;
