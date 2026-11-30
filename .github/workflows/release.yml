@@ -30,11 +30,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # workflow_run fires for completed CI runs whether they passed or failed.
+  # Gate on the conclusion so a red run on main cannot publish; dispatch and
+  # tag pushes do not have a workflow_run conclusion and stay unaffected.
+  ci-gate:
+    name: CI run succeeded
+    runs-on: ubuntu-22.04
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: confirm gate
+        run: echo "CI gate passed"
+
   # Version is computed once and passed down. The Windows leg must not derive it
   # from a tag with its own logic, or a mismatch could ship a binary that
   # disagrees with its asset names.
   version:
     name: version
+    needs: ci-gate
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -182,9 +194,10 @@ jobs:
         if: ${{ needs.version.outputs.is_tag != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ needs.version.outputs.tag }}"
+          tag="$RELEASE_TAG"
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "no $tag release yet; nothing to prune"
             exit 0
