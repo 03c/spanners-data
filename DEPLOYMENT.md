@@ -41,8 +41,10 @@ The merge-to-main path is gated on CI:
 
 A green CI run means: fmt, clippy, rustdoc (`-D warnings`) and workspace
 tests on ubuntu-22.04 and windows-latest, a no-keychain build of
-`spanners-app`, and the driver-integration job against real Postgres 16
-and MySQL 8.4 service containers (`.github/workflows/ci.yml`).
+`spanners-app`, the driver-integration job against real Postgres 16
+and MySQL 8.4 service containers, and release builds of the two
+throwaway UI spikes (`spike-egui`, `spike-tauri`)
+(`.github/workflows/ci.yml`).
 
 ### Confirming a release for a given merge SHA
 
@@ -139,8 +141,10 @@ Write steps — **all scoped to the disposable `qa` connection above**:
 10. **write** — CREATE/INSERT in one buffer. The `local` profile allows
     writes and DDL outright:
     `$S query -c qa --sql "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t (name) VALUES ('a'); SELECT * FROM t"`
-11. **write** — run a script (multi-statement): `--sql -` reads the
-    buffer from stdin:
+11. **write** — run a script (multi-statement). `--sql -` reads the
+    buffer from stdin; first write the throwaway script — it inserts a
+    second row into `t` from step 10 and selects the table back:
+    `printf "INSERT INTO t (name) VALUES ('b');\nSELECT * FROM t;\n" > script.sql`
     `$S query -c qa --sql - < script.sql`
 12. **write** — export streams a SELECT to a file. The query itself is
     read-only; this writes the output file to your disk:
@@ -151,8 +155,9 @@ Write steps — **all scoped to the disposable `qa` connection above**:
     `$S saved add "smoke rows" --sql "SELECT * FROM t"` then
     `$S saved run "smoke rows" -c qa`
 
-Cleanup: delete the temp home and the SQLite file
-(`rm -rf "$SPANNERS_HOME" qa-smoke.db t.csv`). Nothing else was touched.
+Cleanup: delete the temp home, the SQLite file and the scratch files
+(`rm -rf "$SPANNERS_HOME" qa-smoke.db t.csv script.sql`). Nothing else
+was touched.
 
 The README's staging and production examples
 (`--transaction` writes, `--unlock-writes`) need a real server for each
@@ -169,11 +174,14 @@ staging host to run them against.
   reaches the tool in one of these ways:
   1. the OS keychain — a password supplied at `connections add` (or via
      `--password`) is remembered there when a keychain exists;
-  2. `SPANNERS_PASSWORD` in the environment — read by every command
-     that takes `--password`;
+  2. `SPANNERS_PASSWORD` in the environment — read by `query`,
+     `schema`, `explain` and `saved run` only; `export`,
+     `connections add` and `connections test` take `--password` but do
+     not read the variable, so pass it explicitly to those;
   3. `--password` on the command line;
-  4. failing all three, the CLI prompts on the first command that needs
-     it.
+  4. failing all of these, the CLI prompts for the password the first
+     time a command needs it — on a terminal only; a non-interactive
+     shell gets an error instead of a prompt.
   Never commit a password; the repo carries no config file that could
   hold one. (CI uses dummy passwords like `pass` for its throwaway
   service containers — test fixtures, not credentials.)
