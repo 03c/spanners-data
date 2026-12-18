@@ -3,6 +3,7 @@
 A lightweight, fast, cross-platform SQL client for Postgres, MySQL and SQLite.
 
 The plan of record is [PLAN.md](PLAN.md). This README is the working state.
+Deployment and QA verification are documented in [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Status
 
